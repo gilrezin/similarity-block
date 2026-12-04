@@ -12,9 +12,15 @@
 # ---------------------------------------------------------------------------------------------------
 # HOW A QUERY WORKS (same methodology as build-db.py, applied to one tile under the map crosshair)
 #   1. The map centre is projected into the dataset's equal-area CRS for that region and a 2 x 2 km
-#      square is laid around it.
-#   2. Current OSM data for that square is fetched from the Overpass API (roads, buildings, parks,
-#      POIs: the same tag filters as build-db.py) and way geometries are assembled from node lists.
+#      square is laid around it. The page does the same projection client-side (proj4js with the
+#      exact definitions pyproj uses) so the dashed preview square IS the square that will be used.
+#   2. OSM features for that square are read from the SAME Geofabrik state extracts the dataset was
+#      built from (data/osm/*.osm.pbf). A PBF cannot be windowed, so the first query that touches a
+#      state runs build-db's extract_osm_features() over that state once and keeps only the
+#      resulting roads / buildings / parks / POIs / intersections, R-tree indexed, in
+#      data/osm-features/<state>.duckdb (seconds for small states, a few minutes for CA or TX;
+#      `python query.py --build-features all` does them all up front). --source overpass instead
+#      fetches live data from the Overpass API with the same tag filters.
 #   3. The tile is rasterised with build-db's own rasterize_tile() (same 4 channels, same styling),
 #      the urban stats are computed with the same definitions (centroid-in-tile buildings, degree>=3
 #      street intersections, clipped street length, clipped park area), and demographics are
@@ -22,7 +28,12 @@
 #   4. train.embed_tiles() turns raster + stats + demographics into the five unit vectors, and a
 #      DuckDB cosine scan over tile_embeddings returns the nearest tiles, skipping anything within
 #      EXCLUDE_KM of the query and spacing results MIN_SPACING_KM apart so the list shows distinct
-#      places rather than one neighbourhood's overlapping tiles.
+#      places rather than one neighborhood's overlapping tiles.
+#   5. Place names come from OSM too: on first start a one-time pass over every state PBF collects
+#      administrative boundary relations (admin_level 8 = cities/towns, 6 = counties) and
+#      place=city/town/village/hamlet nodes into data/osm-places.duckdb (~10-15 min nationwide,
+#      `python query.py --build-places` does it explicitly). A tile is named by the city polygon
+#      that contains it, else the nearest place node, else its county.
 #
 # Run (geoai env):  python query.py            then open http://localhost:8000
 # ---------------------------------------------------------------------------------------------------
@@ -47,8 +58,9 @@ import numpy as np
 import requests
 import shapely
 from PIL import Image
-from pyproj import Transformer
+from pyproj import CRS, Transformer
 from shapely.geometry import LineString, Point, Polygon, box
+from shapely.ops import polygonize, unary_union
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
@@ -60,6 +72,9 @@ _spec.loader.exec_module(build_db)
 
 DB_PATH = HERE / "data" / "similarity-block.duckdb"
 MODEL_PATH = HERE / "models" / "similarity-block.pt"
+PBF_DIR = HERE / build_db.OSM_DIR                    # data/osm/<state>-latest.osm.pbf (from build-db.py)
+FEATURES_DIR = HERE / "data" / "osm-features"        # per-state feature cache built from those PBFs
+PLACES_DB = HERE / "data" / "osm-places.duckdb"      # nationwide admin boundaries + place nodes
 OVERPASS_URLS = (                       # tried in order; the public instances are often at capacity
     "https://overpass-api.de/api/interpreter",
     "https://overpass.kumi.systems/api/interpreter",
@@ -72,7 +87,48 @@ TILE_M = build_db.TILE_M
 EXCLUDE_KM = 50.0          # neighbours closer than this to the query are not returned
 MIN_SPACING_KM = 5.0       # neighbours closer than this to a better-ranked neighbour are skipped
 CANDIDATES = 3000          # top-N pulled from DuckDB before the spacing filter
+CLOSE_Z = 0.25             # |difference| in standardised units below which a statistic is "matching"
 EMBEDDING_KINDS = ("joint", "built", "raster", "stats", "demo")
+ALL_CRS = sorted({build_db.DEFAULT_CRS, *build_db.REGION_CRS.values()})
+STATS_COLS = [c for c, _ in train.STATS_FEATURES]
+DEMO_COLS = [c for c, _ in train.DEMO_FEATURES]
+
+# (column, label, format, group) for every input the encoders see, in display order
+FEATURE_LABELS = [
+    ("n_buildings", "Buildings", "int", "Urban form"),
+    ("building_area_m2", "Building footprint area", "ha", "Urban form"),
+    ("building_coverage", "Building coverage", "pct", "Urban form"),
+    ("mean_building_area_m2", "Mean building footprint", "m2", "Urban form"),
+    ("n_intersections", "Street intersections", "int", "Urban form"),
+    ("road_km", "Street length", "km", "Urban form"),
+    ("n_pois", "Points of interest", "int", "Urban form"),
+    ("park_coverage", "Park coverage", "pct", "Urban form"),
+    ("pop_per_km2", "Population per km²", "int", "Demographics"),
+    ("median_hh_income", "Median household income", "usd", "Demographics"),
+    ("median_housing_cost", "Median monthly housing cost", "usd", "Demographics"),
+    ("pct_poverty", "Below poverty line", "pct", "Demographics"),
+    ("pct_family_hh", "Family households", "pct", "Demographics"),
+    ("pct_married_couple", "Married-couple households", "pct", "Demographics"),
+    ("pct_other_family", "Other family households", "pct", "Demographics"),
+    ("pct_living_alone", "Living alone", "pct", "Demographics"),
+    ("pct_bachelor_plus", "Bachelor's degree or higher", "pct", "Demographics"),
+    ("pct_owner", "Owner-occupied", "pct", "Demographics"),
+    ("pct_single_family", "Single-family units", "pct", "Demographics"),
+    ("pct_2to4_units", "2 to 4 unit buildings", "pct", "Demographics"),
+    ("pct_5plus_units", "5+ unit buildings", "pct", "Demographics"),
+    ("pct_mobile_other", "Mobile homes / other", "pct", "Demographics"),
+    ("pct_mgmt_prof", "Management / professional jobs", "pct", "Demographics"),
+    ("pct_service", "Service jobs", "pct", "Demographics"),
+    ("pct_sales_office", "Sales / office jobs", "pct", "Demographics"),
+    ("pct_construction", "Construction / maintenance jobs", "pct", "Demographics"),
+    ("pct_production", "Production / transport jobs", "pct", "Demographics"),
+    ("pct_commute_car", "Commute by car", "pct", "Demographics"),
+    ("pct_commute_transit", "Commute by transit", "pct", "Demographics"),
+    ("pct_commute_bike", "Commute by bike", "pct", "Demographics"),
+    ("pct_commute_walk", "Commute on foot", "pct", "Demographics"),
+    ("pct_wfh", "Work from home", "pct", "Demographics"),
+]
+assert {c for c, *_ in FEATURE_LABELS} == set(STATS_COLS) | set(DEMO_COLS)
 
 ROAD_CLASS = {
     **{k: "motorway" for k in ("motorway", "motorway_link")},
@@ -115,8 +171,17 @@ def preview_rgb(png: bytes) -> bytes:
     return buf.getvalue()
 
 
+def state_label(slug: str) -> str:
+    return slug.replace("-", " ").title().replace(" Of ", " of ")
+
+
+def _tag_macro(con) -> None:            # same version-proof map_extract macro build-db.open_db installs
+    t = con.execute("SELECT typeof(map_extract(MAP {'a': 'b'}, 'a'))").fetchone()[0]
+    con.execute("CREATE OR REPLACE MACRO tag(m, k) AS map_extract(m, k)" + ("[1]" if t.upper().endswith("[]") else ""))
+
+
 # ---------------------------------------------------------------------------------------------------
-# Step 2: OSM features for one tile, assembled the way build-db.py assembles them
+# Step 2 (optional): OSM features for one tile from the Overpass API
 # ---------------------------------------------------------------------------------------------------
 def fetch_osm(south: float, west: float, north: float, east: float) -> list[dict]:
     bbox = f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}"
@@ -145,19 +210,17 @@ out body; >; out skel qt;"""
     raise RuntimeError("Overpass unavailable (" + "; ".join(errors) + ")")
 
 
-def build_features(elements: list[dict], fwd: Transformer, bounds: tuple[float, float, float, float]):
-    """Returns (feats for rasterize_tile, stats dict). Mirrors the SQL in build-db.extract_osm_features
-    and build_tiles: closed ways -> polygons, degree>=3 street nodes -> intersections, etc."""
+def features_from_overpass(elements: list[dict], fwd: Transformer):
+    """Overpass JSON -> (feats for rasterize_tile, intersection points). Mirrors the SQL in
+    build-db.extract_osm_features: closed ways -> polygons, degree>=3 street nodes -> intersections."""
     nodes = {e["id"]: e for e in elements if e["type"] == "node"}
     ways = [e for e in elements if e["type"] == "way" and len(e.get("nodes", [])) >= 2]
     xy = {nid: fwd.transform(n["lon"], n["lat"]) for nid, n in nodes.items()}
-    tile = box(*bounds)
-    T2 = TILE_M * TILE_M
 
     def poi_key(tags):
         return next((k for k in build_db.POI_KEYS if k in tags), None)
 
-    feats, buildings, parks, roads, pois = [], [], [], [], []
+    feats = []
     degree: dict[int, int] = {}
     for w in ways:
         tags = w.get("tags", {})
@@ -170,43 +233,244 @@ def build_features(elements: list[dict], fwd: Transformer, bounds: tuple[float, 
         pk = poi_key(tags)
         closed = coords[0] == coords[-1] and len(coords) >= 4
         if road_cls:
-            line = LineString(coords)
-            feats.append(("road", road_cls, shapely.to_wkb(line)))
+            feats.append(("road", road_cls, shapely.to_wkb(LineString(coords))))
             if road_cls in build_db.STREET_CLASSES:
-                roads.append(line)
                 ns = w["nodes"]
                 for i, n in enumerate(ns):
                     degree[n] = degree.get(n, 0) + (1 if i in (0, len(ns) - 1) else 2)
         poly = shapely.make_valid(Polygon(coords)) if closed else None
         if is_building and poly is not None and not poly.is_empty:
             feats.append(("building", None, shapely.to_wkb(poly)))
-            buildings.append(poly)
             if pk:
-                pois.append(poly.centroid); feats.append(("poi", pk, shapely.to_wkb(poly.centroid)))
+                feats.append(("poi", pk, shapely.to_wkb(poly.centroid)))
         elif is_park and poly is not None and not poly.is_empty:
             feats.append(("park", None, shapely.to_wkb(poly)))
-            parks.append(poly)
         elif pk and road_cls is None and poly is not None and not poly.is_empty:
-            pois.append(poly.centroid); feats.append(("poi", pk, shapely.to_wkb(poly.centroid)))
+            feats.append(("poi", pk, shapely.to_wkb(poly.centroid)))
     for nid, n in nodes.items():
         tags = n.get("tags", {})
         pk = poi_key(tags)
         if pk and tags.get("leisure") != "park":
-            p = Point(xy[nid]); pois.append(p); feats.append(("poi", pk, shapely.to_wkb(p)))
-    intersections = [Point(xy[n]) for n, d in degree.items() if d >= 3 and n in xy]
+            feats.append(("poi", pk, shapely.to_wkb(Point(xy[nid]))))
+    intersections = [xy[n] for n, d in degree.items() if d >= 3 and n in xy]
+    return feats, intersections
 
+
+def stats_from_features(feats, intersections, bounds) -> dict:
+    """The tile_stats columns, with build-db's definitions: buildings counted by centroid, street
+    length and park area clipped to the tile, intersections and POIs inside the tile."""
+    tile = box(*bounds)
+    T2 = TILE_M * TILE_M
+    buildings, roads, parks, pois = [], [], [], []
+    for kind, cls, wkb in feats:
+        g = shapely.from_wkb(bytes(wkb))
+        if kind == "building":
+            buildings.append(g)
+        elif kind == "road" and cls in build_db.STREET_CLASSES:
+            roads.append(g)
+        elif kind == "park":
+            parks.append(g)
+        elif kind == "poi":
+            pois.append(g)
     in_tile = [b for b in buildings if tile.contains(b.centroid)]
     b_area = float(sum(b.area for b in in_tile))
     road_m = float(sum(r.intersection(tile).length for r in roads))
     park_m2 = float(sum(p.intersection(tile).area for p in parks))
-    stats = {
+    return {
         "n_buildings": len(in_tile), "building_area_m2": b_area, "building_coverage": b_area / T2,
         "mean_building_area_m2": (b_area / len(in_tile)) if in_tile else None,
-        "n_intersections": sum(tile.contains(p) for p in intersections),
+        "n_intersections": sum(tile.contains(Point(x, y)) for x, y in intersections),
         "road_km": road_m / 1000.0, "n_pois": sum(tile.contains(p) for p in pois),
         "park_area_m2": park_m2, "park_coverage": park_m2 / T2,
     }
-    return feats, stats
+
+
+# ---------------------------------------------------------------------------------------------------
+# Step 2 (default): the same features out of the local Geofabrik extracts, via a per-state cache
+# ---------------------------------------------------------------------------------------------------
+_features_lock = threading.Lock()
+
+
+def ensure_features(slug: str) -> Path:
+    """Build data/osm-features/<state>.duckdb (feats + intersections, R-tree indexed) from the state's
+    PBF with build-db's own extraction code, unless it already exists."""
+    out = FEATURES_DIR / f"{slug}.duckdb"
+    if out.is_file():
+        return out
+    pbf = PBF_DIR / f"{slug}-latest.osm.pbf"
+    if not pbf.is_file():
+        raise RuntimeError(f"{pbf.name} not found in {PBF_DIR}; run build-db.py for {slug} first")
+    with _features_lock:
+        if out.is_file():
+            return out
+        FEATURES_DIR.mkdir(parents=True, exist_ok=True)
+        crs = build_db.REGION_CRS.get(slug, build_db.DEFAULT_CRS)
+        scratch, tmp = FEATURES_DIR / f"{slug}.work.duckdb", FEATURES_DIR / f"{slug}.partial.duckdb"
+        for p in (scratch, tmp):
+            if p.exists():
+                p.unlink()
+        print(f"building feature cache for {slug} from {pbf.name} ({pbf.stat().st_size / 1e6:,.0f} MB) ...", flush=True)
+        t0 = time.time()
+        con = duckdb.connect()
+        try:
+            con.execute("LOAD spatial")
+            con.execute(f"SET temp_directory = '{(FEATURES_DIR / 'tmp').as_posix()}'")
+            con.execute("SET preserve_insertion_order = false; SET enable_progress_bar = false")
+            _tag_macro(con)
+            con.execute(f"ATTACH '{scratch.as_posix()}' AS w")
+            build_db.extract_osm_features(con, pbf, crs)
+            con.execute(f"ATTACH '{tmp.as_posix()}' AS f")
+            con.execute("CREATE TABLE f.feats AS SELECT kind, cls, geom FROM w.feats")
+            con.execute("CREATE TABLE f.intersections AS SELECT geom FROM w.intersections")
+            con.execute("CREATE INDEX feats_rtree ON f.feats USING RTREE (geom)")
+            con.execute("CREATE INDEX int_rtree ON f.intersections USING RTREE (geom)")
+            con.execute("DETACH f; DETACH w")
+        finally:
+            con.close()
+            if scratch.exists():
+                scratch.unlink()
+        tmp.replace(out)
+        print(f"  {slug}: feature cache ready in {(time.time() - t0) / 60:.1f} min ({out.stat().st_size / 1e6:,.0f} MB)", flush=True)
+    return out
+
+
+def states_for_tile(con, tile_wgs84_wkt: str) -> list[str]:
+    """Geofabrik slugs of every state whose tracts the tile touches (border tiles need two extracts)."""
+    fips = [r[0] for r in con.execute(
+        "SELECT DISTINCT statefp FROM tracts WHERE ST_Intersects(geom, ST_GeomFromText(?))", [tile_wgs84_wkt]).fetchall()]
+    by_fips = {f: slug for slug, (f, _) in build_db.STATES.items()}
+    return [by_fips[f] for f in fips if f in by_fips]
+
+
+def local_features(slugs: list[str], bounds) -> tuple[list, list]:
+    """feats + intersection points intersecting the tile, from each state's cache, de-duplicated
+    (ways crossing a state line are present in both extracts)."""
+    xmin, ymin, xmax, ymax = bounds
+    env = f"ST_MakeEnvelope({xmin}, {ymin}, {xmax}, {ymax})"
+    feats, seen, pts = [], set(), set()
+    for slug in slugs:
+        path = ensure_features(slug)
+        con = duckdb.connect(str(path), read_only=True)
+        try:
+            con.execute("LOAD spatial")
+            for kind, cls, wkb in con.execute(f"SELECT kind, cls, ST_AsWKB(geom) FROM feats WHERE ST_Intersects(geom, {env})").fetchall():
+                key = (kind, cls, bytes(wkb))
+                if key not in seen:
+                    seen.add(key); feats.append(key)
+            pts.update(con.execute(f"SELECT ST_X(geom), ST_Y(geom) FROM intersections WHERE ST_Intersects(geom, {env})").fetchall())
+        finally:
+            con.close()
+    return feats, sorted(pts)
+
+
+# ---------------------------------------------------------------------------------------------------
+# Step 5: place names from OSM (admin boundary relations + place nodes), nationwide, built once
+# ---------------------------------------------------------------------------------------------------
+def _state_places(con, pbf: Path, slug: str) -> tuple[int, int]:
+    f = pbf.as_posix()
+    con.execute(f"""
+        CREATE OR REPLACE TABLE rel AS
+        SELECT id, tag(tags, 'name') AS name, tag(tags, 'admin_level') AS level, refs, ref_types, ref_roles
+        FROM ST_ReadOSM('{f}')
+        WHERE kind = 'relation' AND tag(tags, 'boundary') = 'administrative'
+          AND tag(tags, 'admin_level') IN ('6', '8') AND tag(tags, 'name') IS NOT NULL
+    """)
+    con.execute("""
+        CREATE OR REPLACE TABLE members AS
+        SELECT DISTINCT id AS rel_id, ref AS way_id
+        FROM (SELECT id, UNNEST(refs) AS ref, UNNEST(ref_types) AS rtype, UNNEST(ref_roles) AS role FROM rel)
+        WHERE rtype = 'way' AND role IN ('outer', '')
+    """)
+    con.execute(f"CREATE OR REPLACE TABLE mways AS SELECT id, refs FROM ST_ReadOSM('{f}') WHERE kind = 'way' AND id IN (SELECT way_id FROM members)")
+    con.execute(f"CREATE OR REPLACE TABLE mnodes AS SELECT id, lon, lat FROM ST_ReadOSM('{f}') WHERE kind = 'node' AND id IN (SELECT UNNEST(refs) FROM mways)")
+    con.execute("""
+        CREATE OR REPLACE TABLE mlines AS
+        SELECT r.id, ST_AsWKB(ST_MakeLine(list(ST_Point(n.lon, n.lat) ORDER BY r.idx))) AS wkb
+        FROM (SELECT id, UNNEST(refs) AS ref, generate_subscripts(refs, 1) AS idx FROM mways) r
+        JOIN mnodes n ON n.id = r.ref
+        GROUP BY r.id HAVING count(*) >= 2
+    """)
+    rows = con.execute("""
+        SELECT r.name, r.level, list(l.wkb) FROM rel r
+        JOIN members m ON m.rel_id = r.id JOIN mlines l ON l.id = m.way_id
+        GROUP BY r.id, r.name, r.level
+    """).fetchall()
+    admin = []
+    for name, level, wkbs in rows:         # member ways -> rings -> (multi)polygon; clipped relations drop out
+        try:
+            polys = list(polygonize(unary_union([shapely.from_wkb(bytes(w)) for w in wkbs])))
+        except Exception:
+            polys = []
+        if polys:
+            admin.append((slug, name, level, shapely.to_wkb(unary_union(polys))))
+    if admin:                              # DC, for instance, has no admin_level 8 relations
+        con.executemany("INSERT INTO p.admin SELECT ?, ?, ?, ST_GeomFromWKB(?)", admin)
+    con.execute(f"""
+        INSERT INTO p.place_nodes
+        SELECT '{slug}', tag(tags, 'name'), tag(tags, 'place'), TRY_CAST(tag(tags, 'population') AS BIGINT), ST_Point(lon, lat)
+        FROM ST_ReadOSM('{f}')
+        WHERE kind = 'node' AND tag(tags, 'place') IN ('city', 'town', 'village', 'hamlet') AND tag(tags, 'name') IS NOT NULL
+    """)
+    n_nodes = con.execute(f"SELECT count(*) FROM p.place_nodes WHERE state = '{slug}'").fetchone()[0]
+    return len(admin), n_nodes
+
+
+def ensure_places(force: bool = False) -> Path:
+    if PLACES_DB.is_file() and not force:
+        return PLACES_DB
+    pbfs = [(slug, PBF_DIR / f"{slug}-latest.osm.pbf") for slug in build_db.STATES]
+    pbfs = [(s, p) for s, p in pbfs if p.is_file()]
+    if not pbfs:
+        raise RuntimeError(f"no state PBFs in {PBF_DIR}; run build-db.py first")
+    tmp = PLACES_DB.with_suffix(".partial.duckdb")
+    if tmp.exists():
+        tmp.unlink()
+    print(f"building OSM place index from {len(pbfs)} state extracts (one-time) ...", flush=True)
+    t0 = time.time()
+    con = duckdb.connect()
+    try:
+        con.execute("LOAD spatial")
+        con.execute(f"SET temp_directory = '{(PLACES_DB.parent / 'work' / 'tmp').as_posix()}'")
+        con.execute("SET preserve_insertion_order = false; SET enable_progress_bar = false")
+        _tag_macro(con)
+        con.execute(f"ATTACH '{tmp.as_posix()}' AS p")
+        con.execute("CREATE TABLE p.admin (state VARCHAR, name VARCHAR, level VARCHAR, geom GEOMETRY)")
+        con.execute("CREATE TABLE p.place_nodes (state VARCHAR, name VARCHAR, ptype VARCHAR, population BIGINT, geom GEOMETRY)")
+        for slug, pbf in pbfs:
+            t1 = time.time()
+            n_admin, n_nodes = _state_places(con, pbf, slug)
+            print(f"  {slug}: {n_admin:,} boundaries, {n_nodes:,} place nodes ({time.time() - t1:.0f} s)", flush=True)
+        con.execute("CREATE INDEX admin_rtree ON p.admin USING RTREE (geom)")
+        con.execute("CREATE INDEX place_rtree ON p.place_nodes USING RTREE (geom)")
+        con.execute("DETACH p")
+    finally:
+        con.close()
+    if PLACES_DB.exists():
+        PLACES_DB.unlink()
+    tmp.replace(PLACES_DB)
+    print(f"  place index ready in {(time.time() - t0) / 60:.1f} min ({PLACES_DB.stat().st_size / 1e6:,.0f} MB)", flush=True)
+    return PLACES_DB
+
+
+def place_name(pcon, lon: float, lat: float, state: str | None) -> str:
+    """'City, State' from the containing admin_level-8 polygon, else the nearest place node (bigger
+    places preferred), else the county."""
+    pt = f"ST_Point({lon:.6f}, {lat:.6f})"
+    name = pcon.execute(f"""
+        SELECT name FROM admin WHERE level = '8' AND ST_Intersects(geom, {pt}) AND ST_Contains(geom, {pt})
+        ORDER BY ST_Area(geom) LIMIT 1""").fetchone()
+    if name is None:
+        name = pcon.execute(f"""
+            SELECT name FROM place_nodes
+            WHERE ST_Intersects(geom, ST_MakeEnvelope({lon - 0.25:.6f}, {lat - 0.2:.6f}, {lon + 0.25:.6f}, {lat + 0.2:.6f}))
+            ORDER BY ST_Distance(geom, {pt}) * CASE ptype WHEN 'city' THEN 0.4 WHEN 'town' THEN 0.7 WHEN 'village' THEN 0.9 ELSE 1.0 END
+            LIMIT 1""").fetchone()
+    if name is None:
+        name = pcon.execute(f"""
+            SELECT name FROM admin WHERE level = '6' AND ST_Intersects(geom, {pt}) AND ST_Contains(geom, {pt})
+            ORDER BY ST_Area(geom) LIMIT 1""").fetchone()
+    parts = [name[0] if name else None, state_label(state) if state else None]
+    return ", ".join(p for p in parts if p) or "Unknown location"
 
 
 # ---------------------------------------------------------------------------------------------------
@@ -286,7 +550,8 @@ def demographics(con, crs: str, bounds, tile_wgs84_wkt: str) -> tuple[dict, dict
 # The query service
 # ---------------------------------------------------------------------------------------------------
 class Service:
-    def __init__(self, db: Path, model_path: Path):
+    def __init__(self, db: Path, model_path: Path, source: str = "pbf"):
+        self.source = source
         self.con = duckdb.connect(str(db), read_only=True)
         self.con.execute("LOAD spatial")
         try:
@@ -295,12 +560,34 @@ class Service:
             pass
         self.dim = int(self.con.execute("SELECT dim FROM embedding_runs ORDER BY trained_at DESC LIMIT 1").fetchone()[0])
         self.n_tiles = self.con.execute("SELECT count(*) FROM tile_embeddings").fetchone()[0]
+        self.places = duckdb.connect(str(ensure_places()), read_only=True)
+        self.places.execute("LOAD spatial")
         self.model, self.stats_sc, self.demo_sc, self.device = train.load_model(model_path)
         self.lock = threading.Lock()
 
     def cursor(self):
         return self.con.cursor()          # per-request connection: DuckDB connections are not thread-safe
 
+    # -- feature comparison -----------------------------------------------------------------------
+    def standardized(self, feats: dict) -> np.ndarray:
+        """All model inputs of one tile in the encoders' standardised units (same scalers as training)."""
+        zs = self.stats_sc.transform({c: np.array([feats.get(c)], dtype=float) for c in STATS_COLS})[0]
+        zd = self.demo_sc.transform({c: np.array([feats.get(c)], dtype=float) for c in DEMO_COLS})[0]
+        return np.concatenate([zs, zd])
+
+    @staticmethod
+    def model_features(stats: dict, demo: dict) -> dict:
+        return {c: stats.get(c) for c in STATS_COLS} | {c: demo.get(c) for c in DEMO_COLS}
+
+    def compare(self, query: dict, other: dict) -> dict:
+        zq, zo = self.standardized(query), self.standardized(other)
+        out = {}
+        for i, c in enumerate(STATS_COLS + DEMO_COLS):
+            dz = None if query.get(c) is None or other.get(c) is None else round(float(abs(zq[i] - zo[i])), 3)
+            out[c] = {"value": other.get(c), "query": query.get(c), "dz": dz, "close": dz is not None and dz < CLOSE_Z}
+        return out
+
+    # -- embedding the tile under the crosshair ----------------------------------------------------
     def embed_location(self, lon: float, lat: float) -> dict:
         crs = pick_crs(lon, lat)
         fwd = Transformer.from_crs("EPSG:4326", crs, always_xy=True)
@@ -312,40 +599,49 @@ class Service:
         lons, lats = [c[0] for c in corners], [c[1] for c in corners]
         wkt = Polygon(corners + [corners[0]]).wkt
 
-        try:
-            elements = fetch_osm(min(lats), min(lons), max(lats), max(lons))
-        except RuntimeError as e:
-            stored = self.nearest_stored(lon, lat)
-            if stored is None:
-                raise RuntimeError(f"{e}; and no precomputed tile within {FALLBACK_SNAP_KM} km to fall back on")
-            stored["source"] = f"Overpass unavailable: used stored tile {stored['tile_id']} " \
-                               f"({stored['snap_km']:.1f} km from the crosshair)"
-            return stored
-        feats, stats = build_features(elements, fwd, bounds)
-        png = build_db.rasterize_tile(feats, *bounds)
         con = self.cursor()
         try:
+            slugs = states_for_tile(con, wkt)
+            if self.source == "pbf":
+                if not slugs:
+                    raise RuntimeError("the crosshair is outside every census tract (outside the US?)")
+                feats, intersections = local_features(slugs, bounds)
+                source = f"local OSM extract ({', '.join(slugs)}), embedded now"
+            else:
+                try:
+                    elements = fetch_osm(min(lats), min(lons), max(lats), max(lons))
+                except RuntimeError as e:
+                    stored = self.nearest_stored(lon, lat)
+                    if stored is None:
+                        raise RuntimeError(f"{e}; and no precomputed tile within {FALLBACK_SNAP_KM} km to fall back on")
+                    stored["source"] = f"Overpass unavailable: used stored tile {stored['tile_id']} " \
+                                       f"({stored['snap_km']:.1f} km from the crosshair)"
+                    return stored
+                feats, intersections = features_from_overpass(elements, fwd)
+                source = "live Overpass data, embedded now"
+            stats = stats_from_features(feats, intersections, bounds)
+            png = build_db.rasterize_tile(feats, *bounds)
             demo, demo_meta = demographics(con, crs, bounds, wkt)
         finally:
             con.close()
         with self.lock:
             emb = train.embed_tiles(self.model, self.stats_sc, self.demo_sc, self.device, [png], [stats], [demo])
+            place = place_name(self.places.cursor(), lon, lat, slugs[0] if slugs else None)
         return {
-            "crs": crs, "polygon": [[la, lo] for lo, la in corners], "png": png, "stats": stats,
-            "demo": demo, "demo_meta": demo_meta, "n_osm_features": len(feats),
-            "embeddings": {k: v[0] for k, v in emb.items()}, "source": "live OSM data, embedded now",
+            "crs": crs, "polygon": [[lo, la] for lo, la in corners], "png": png, "place": place,
+            "features": self.model_features(stats, demo), "demo_meta": demo_meta, "n_osm_features": len(feats),
+            "embeddings": {k: v[0] for k, v in emb.items()}, "source": source,
         }
 
     def nearest_stored(self, lon: float, lat: float) -> dict | None:
-        """Fallback: the precomputed tile (raster, stats, demographics, embeddings) nearest the crosshair."""
+        """Fallback (Overpass mode): the precomputed tile nearest the crosshair, with everything stored."""
         con = self.cursor()
         try:
             cur = con.execute(f"""
-                SELECT t.tile_id, t.crs, t.lon, t.lat, ST_AsGeoJSON(t.geom_wgs84) AS geojson, r.png,
+                SELECT t.tile_id, t.state, t.crs, t.lon, t.lat, ST_AsGeoJSON(t.geom_wgs84) AS geojson, r.png,
                        {', '.join(f'e.emb_{k}' for k in EMBEDDING_KINDS)},
-                       s.n_buildings, s.building_area_m2, s.building_coverage, s.mean_building_area_m2,
-                       s.n_intersections, s.road_km, s.n_pois, s.park_area_m2, s.park_coverage,
-                       d.pop_per_km2, d.median_hh_income, d.pct_commute_transit, a.n_tracts, a.tract_coverage
+                       {', '.join(f's.{c}' for c in STATS_COLS)}, {', '.join(f'd.{c}' for c in DEMO_COLS)},
+                       a.n_tracts, a.tract_coverage
                 FROM tiles t
                 JOIN tile_raster r ON r.tile_id = t.tile_id
                 JOIN tile_embeddings e ON e.tile_id = t.tile_id
@@ -366,26 +662,28 @@ class Service:
         if snap > FALLBACK_SNAP_KM:
             return None
         ring = json.loads(d["geojson"])["coordinates"][0]
+        with self.lock:
+            place = place_name(self.places.cursor(), d["lon"], d["lat"], d["state"])
         return {
-            "tile_id": d["tile_id"], "snap_km": snap, "crs": d["crs"], "polygon": [[la, lo] for lo, la in ring],
-            "png": bytes(d["png"]), "n_osm_features": None,
-            "stats": {k: d[k] for k in ("n_buildings", "building_area_m2", "building_coverage", "mean_building_area_m2",
-                                         "n_intersections", "road_km", "n_pois", "park_area_m2", "park_coverage")},
-            "demo": {k: d[k] for k in ("pop_per_km2", "median_hh_income", "pct_commute_transit")},
+            "tile_id": d["tile_id"], "snap_km": snap, "crs": d["crs"], "polygon": [[lo, la] for lo, la in ring],
+            "png": bytes(d["png"]), "n_osm_features": None, "place": place,
+            "features": {c: d[c] for c in STATS_COLS + DEMO_COLS},
             "demo_meta": {"n_tracts": d["n_tracts"], "tract_coverage": d["tract_coverage"]},
             "embeddings": {k: np.asarray(d[f"emb_{k}"], dtype=np.float32) for k in EMBEDDING_KINDS},
         }
 
-    def knn(self, vec: np.ndarray, kind: str, lon: float, lat: float, k: int) -> list[dict]:
+    # -- nearest neighbours ------------------------------------------------------------------------
+    def knn(self, query: dict, kind: str, lon: float, lat: float, k: int) -> list[dict]:
         if kind not in EMBEDDING_KINDS:
             raise ValueError(f"unknown embedding kind {kind!r}")
+        vec = query["embeddings"][kind]
         con = self.cursor()
         try:
-            rows = con.execute(f"""
+            cur = con.execute(f"""
                 SELECT e.tile_id, t.state, t.lon, t.lat,
                        array_cosine_similarity(e.emb_{kind}, ?::FLOAT[{self.dim}]) AS sim,
-                       s.n_buildings, s.intersections_per_km2, d.pop_per_km2, d.median_hh_income,
-                       ST_AsGeoJSON(t.geom_wgs84) AS geojson
+                       ST_AsGeoJSON(t.geom_wgs84) AS geojson,
+                       {', '.join(f's.{c}' for c in STATS_COLS)}, {', '.join(f'd.{c}' for c in DEMO_COLS)}
                 FROM tile_embeddings e
                 JOIN tiles t ON t.tile_id = e.tile_id
                 JOIN tile_stats s ON s.tile_id = e.tile_id
@@ -393,20 +691,23 @@ class Service:
                 WHERE 2 * 6371 * asin(sqrt(pow(sin(radians(t.lat - ?) / 2), 2)
                       + cos(radians(?)) * cos(radians(t.lat)) * pow(sin(radians(t.lon - ?) / 2), 2))) > ?
                 ORDER BY sim DESC LIMIT {CANDIDATES}
-            """, [vec.astype(np.float32).tolist(), lat, lat, lon, EXCLUDE_KM]).fetchall()
+            """, [vec.astype(np.float32).tolist(), lat, lat, lon, EXCLUDE_KM])
+            cols = [c[0] for c in cur.description]
+            rows = [dict(zip(cols, r)) for r in cur.fetchall()]
         finally:
             con.close()
         out = []
-        for tile_id, state, tlon, tlat, sim, nb, ipk, pop, inc, gj in rows:
-            if any(haversine_km(tlon, tlat, o["lon"], o["lat"]) < MIN_SPACING_KM for o in out):
+        pcur = self.places.cursor()
+        for r in rows:
+            if any(haversine_km(r["lon"], r["lat"], o["lon"], o["lat"]) < MIN_SPACING_KM for o in out):
                 continue
-            out.append({"rank": len(out) + 1, "tile_id": tile_id, "state": state.replace("-", " ").title(),
-                        "lon": tlon, "lat": tlat, "similarity": round(float(sim), 4),
-                        "n_buildings": int(nb), "intersections_per_km2": round(float(ipk), 1),
-                        "pop_per_km2": None if pop is None else round(float(pop)),
-                        "median_hh_income": None if inc is None else round(float(inc)),
-                        "distance_km": round(haversine_km(tlon, tlat, lon, lat)),
-                        "geometry": json.loads(gj)})
+            feats = {c: r[c] for c in STATS_COLS + DEMO_COLS}
+            out.append({"rank": len(out) + 1, "tile_id": r["tile_id"], "state": state_label(r["state"]),
+                        "place": place_name(pcur, r["lon"], r["lat"], r["state"]),
+                        "lon": r["lon"], "lat": r["lat"], "similarity": round(float(r["sim"]), 4),
+                        "distance_km": round(haversine_km(r["lon"], r["lat"], lon, lat)),
+                        "features": self.compare(query["features"], feats),
+                        "geometry": json.loads(r["geojson"])})
             if len(out) >= k:
                 break
         return out
@@ -429,53 +730,68 @@ PAGE = r"""<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>SimilarityBlock</title>
-<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
-<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<link rel="stylesheet" href="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.css">
+<script src="https://unpkg.com/maplibre-gl@4.7.1/dist/maplibre-gl.js"></script>
+<script src="https://cdnjs.cloudflare.com/ajax/libs/proj4js/2.11.0/proj4.js"></script>
 <style>
-  :root { --panel: 380px; --ink: #1b1b1b; --muted: #6b6b6b; --line: #e3e3e3; --accent: #1f6feb; }
+  :root { --panel: 420px; --ink: #1b1b1b; --muted: #6b6b6b; --line: #e6e6e6; --accent: #1f6feb; --bg: #fafafa;
+          --close: #e3f5e8; --close-ink: #136c2e; }
   * { box-sizing: border-box; }
-  body { margin: 0; font: 14px/1.4 system-ui, -apple-system, Segoe UI, Roboto, sans-serif; color: var(--ink); }
-  #app { display: grid; grid-template-columns: 1fr var(--panel); height: 100vh; }
+  body { margin: 0; font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); }
+  #app { display: grid; grid-template-columns: var(--panel) 1fr; height: 100vh; }
+  #panel { border-right: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; background: #fff; }
   #map { position: relative; }
   #crosshair { position: absolute; left: 50%; top: 50%; width: 34px; height: 34px; margin: -17px 0 0 -17px;
-    pointer-events: none; z-index: 800; }
-  #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #d00; }
+    pointer-events: none; z-index: 5; }
+  #crosshair:before, #crosshair:after { content: ""; position: absolute; background: #d00; box-shadow: 0 0 0 1px #fff; }
   #crosshair:before { left: 16px; top: 0; width: 2px; height: 34px; }
   #crosshair:after { top: 16px; left: 0; height: 2px; width: 34px; }
-  #tilebox { position: absolute; left: 50%; top: 50%; border: 1.5px dashed rgba(200,0,0,.7); pointer-events: none;
-    z-index: 799; transform: translate(-50%, -50%); }
-  #panel { border-left: 1px solid var(--line); display: flex; flex-direction: column; min-height: 0; }
-  #controls { padding: 14px 16px; border-bottom: 1px solid var(--line); }
-  h1 { font-size: 18px; margin: 0 0 2px; }
-  .sub { color: var(--muted); font-size: 12px; margin-bottom: 10px; }
+  #controls { padding: 16px 18px 12px; border-bottom: 1px solid var(--line); }
+  h1 { font-size: 20px; margin: 0 0 2px; letter-spacing: -0.01em; }
+  .sub { color: var(--muted); font-size: 12px; margin-bottom: 12px; }
   .row { display: flex; gap: 8px; align-items: center; margin-bottom: 8px; }
   label { font-size: 12px; color: var(--muted); }
-  select, input { font: inherit; padding: 4px 6px; border: 1px solid var(--line); border-radius: 4px; }
-  button { font: inherit; font-weight: 600; width: 100%; padding: 9px; border: 0; border-radius: 6px;
+  select, input { font: inherit; padding: 5px 7px; border: 1px solid var(--line); border-radius: 6px; background: #fff; }
+  select { flex: 1; }
+  button.primary { font: inherit; font-weight: 600; width: 100%; padding: 10px; border: 0; border-radius: 8px;
     background: var(--accent); color: #fff; cursor: pointer; }
-  button:disabled { background: #9ab7e6; cursor: wait; }
+  button.primary:disabled { background: #9ab7e6; cursor: wait; }
   #status { font-size: 12px; color: var(--muted); min-height: 16px; margin-top: 8px; }
-  #query { display: none; gap: 10px; padding: 12px 16px; border-bottom: 1px solid var(--line); }
-  #query img, .result img { width: 96px; height: 96px; image-rendering: pixelated; border: 1px solid var(--line);
-    background: #000; flex: none; }
-  .kv { font-size: 12px; color: var(--muted); }
+  #results { overflow-y: auto; flex: 1; background: var(--bg); }
+  .card { background: #fff; border-bottom: 1px solid var(--line); padding: 12px 18px; }
+  .card.query { border-left: 4px solid #d00; }
+  .card .head { display: flex; gap: 12px; cursor: pointer; }
+  .card .head:hover .title { color: var(--accent); }
+  .thumb { width: 96px; height: 96px; image-rendering: pixelated; border-radius: 6px; background: #000; flex: none;
+    cursor: zoom-in; transition: width .15s, height .15s; }
+  .thumb.big { width: 100%; height: auto; aspect-ratio: 1; cursor: zoom-out; }
+  .card.expanded .head { flex-direction: column; }
+  .title { font-weight: 600; font-size: 15px; }
+  .title .sim { float: right; color: var(--accent); font-variant-numeric: tabular-nums; font-size: 13px; }
+  .kv { font-size: 12px; color: var(--muted); line-height: 1.5; }
   .kv b { color: var(--ink); font-weight: 600; }
-  #results { overflow-y: auto; flex: 1; }
-  .result { display: flex; gap: 10px; padding: 10px 16px; border-bottom: 1px solid var(--line); cursor: pointer; }
-  .result:hover { background: #f4f7fb; }
-  .result .t { font-weight: 600; }
-  .result .sim { float: right; color: var(--accent); font-variant-numeric: tabular-nums; }
-  .empty { padding: 24px 16px; color: var(--muted); font-size: 13px; }
+  .more { font: inherit; font-size: 12px; color: var(--accent); background: none; border: 0; padding: 6px 0 0; cursor: pointer; }
+  .details { display: none; margin-top: 8px; }
+  .card.open .details { display: block; }
+  table { width: 100%; border-collapse: collapse; font-size: 12px; }
+  th { text-align: left; color: var(--muted); font-weight: 500; padding: 6px 4px 2px; border-bottom: 1px solid var(--line); }
+  th.grp { padding-top: 10px; color: var(--ink); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: .04em; }
+  td { padding: 3px 4px; border-bottom: 1px solid #f1f1f1; font-variant-numeric: tabular-nums; }
+  td.num { text-align: right; white-space: nowrap; }
+  tr.close td { background: var(--close); color: var(--close-ink); }
+  tr.close td:first-child::after { content: " ✓"; }
+  .legend { font-size: 11px; color: var(--muted); margin-top: 6px; }
+  .legend span { background: var(--close); color: var(--close-ink); padding: 1px 5px; border-radius: 3px; }
+  .empty { padding: 24px 18px; color: var(--muted); font-size: 13px; }
 </style>
 </head>
 <body>
 <div id="app">
-  <div id="map"><div id="tilebox"></div><div id="crosshair"></div></div>
   <div id="panel">
     <div id="controls">
       <h1>SimilarityBlock</h1>
-      <div class="sub">Pan the map so the crosshair sits on a neighbourhood, then search for the most similar
-        2 &times; 2 km tiles elsewhere in the United States (within __EXCLUDE__ km is excluded).</div>
+      <div class="sub">Pan the map so the dashed square covers a neighborhood, then find the most similar
+        2 &times; 2 km tiles elsewhere in the United States (anything within __EXCLUDE__ km is excluded).</div>
       <div class="row">
         <label for="kind">Embedding</label>
         <select id="kind">
@@ -486,87 +802,137 @@ PAGE = r"""<!doctype html>
           <option value="demo">Demographics only</option>
         </select>
         <label for="k">k</label>
-        <input id="k" type="number" min="1" max="50" value="10" style="width:56px">
+        <input id="k" type="number" min="1" max="50" value="10" style="width:58px">
       </div>
-      <button id="search">Search this tile</button>
+      <button class="primary" id="search">Search this tile</button>
       <div id="status"></div>
-    </div>
-    <div id="query">
-      <img id="qimg" alt="query tile raster">
-      <div class="kv" id="qinfo"></div>
     </div>
     <div id="results"><div class="empty">No search yet.</div></div>
   </div>
+  <div id="map"><div id="crosshair"></div></div>
 </div>
 <script>
-const map = L.map('map', { zoomControl: true }).setView([39.5, -98.35], 4);
-L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 19,
-  attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
-let queryLayer = null, resultLayer = null;
+const PROJ = __PROJ__;                 // exact CRS definitions pyproj uses on the server
+const TILE_M = __TILE_M__;
+const FEATURES = __FEATURES__;         // [column, label, format, group]
 const $ = id => document.getElementById(id);
 
-function drawTilebox() {                              // 2 km square around the crosshair, in screen pixels
-  const c = map.getCenter();
-  const metersPerPx = 40075016.686 * Math.abs(Math.cos(c.lat * Math.PI / 180)) / Math.pow(2, map.getZoom() + 8);
-  const px = __TILE_M__ / metersPerPx;
-  const box = $('tilebox');
-  box.style.width = box.style.height = px + 'px';
-  box.style.display = px > 12 ? 'block' : 'none';
+function pickCrs(lon, lat) {           // same rule as the server
+  if (lat > 50 && lon < -129) return '__CRS_AK__';
+  if (lat < 23 && lon < -150) return '__CRS_HI__';
+  if (lat < 19.5 && lon > -68.5) return '__CRS_PR__';
+  return '__CRS_DEFAULT__';
 }
-map.on('move zoom', drawTilebox); drawTilebox();
+function tilePolygon(lon, lat) {       // the 2 km square in the equal-area CRS, back in lon/lat
+  const def = PROJ[pickCrs(lon, lat)], h = TILE_M / 2;
+  const [x, y] = proj4(def, [lon, lat]);
+  const ring = [[x - h, y - h], [x + h, y - h], [x + h, y + h], [x - h, y + h]].map(p => proj4(def, 'WGS84', p));
+  ring.push(ring[0]);
+  return { type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] } };
+}
+const EMPTY = { type: 'FeatureCollection', features: [] };
+const map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty',
+  center: [-98.35, 39.5], zoom: 3.4 });
+map.addControl(new maplibregl.NavigationControl(), 'top-right');
+map.addControl(new maplibregl.ScaleControl({ unit: 'metric' }), 'bottom-right');
+map.on('load', () => {
+  for (const [id, color, dash] of [['preview', '#d00', [2, 2]], ['query', '#d00', null], ['result', '#1f6feb', null]]) {
+    map.addSource(id, { type: 'geojson', data: EMPTY });
+    const paint = { 'line-color': color, 'line-width': 2 };
+    if (dash) paint['line-dasharray'] = dash;
+    map.addLayer({ id, type: 'line', source: id, paint });
+  }
+  updatePreview();
+});
+function updatePreview() {
+  if (!map.getSource('preview')) return;
+  const c = map.getCenter();
+  map.getSource('preview').setData(tilePolygon(c.lng, c.lat));
+}
+map.on('move', updatePreview);
 
-const fmt = (v, d = 0) => v == null ? '–' : Number(v).toLocaleString(undefined, { maximumFractionDigits: d });
-const pct = v => v == null ? '–' : (100 * v).toFixed(0) + '%';
+const fmt = (v, kind) => {
+  if (v == null) return '–';
+  switch (kind) {
+    case 'pct': return (100 * v).toFixed(v < 0.1 ? 1 : 0) + '%';
+    case 'usd': return '$' + Math.round(v).toLocaleString();
+    case 'km':  return v.toFixed(1) + ' km';
+    case 'm2':  return Math.round(v).toLocaleString() + ' m²';
+    case 'ha':  return (v / 1e4).toFixed(1) + ' ha';
+    default:    return Math.round(v).toLocaleString();
+  }
+};
+const get = (f, c) => f[c] && typeof f[c] === 'object' ? f[c].value : f[c];
+
+function detailsTable(features, withQuery) {
+  let html = '<table>';
+  let group = null;
+  for (const [col, label, kind, grp] of FEATURES) {
+    if (grp !== group) {
+      group = grp;
+      html += `<tr><th class="grp">${grp}</th><th class="grp"></th>${withQuery ? '<th class="grp"></th>' : ''}</tr>` +
+              `<tr><th>Statistic</th><th style="text-align:right">${withQuery ? 'This tile' : 'Value'}</th>${withQuery ? '<th style="text-align:right">Query</th>' : ''}</tr>`;
+    }
+    const f = features[col];
+    const close = withQuery && f && f.close;
+    html += `<tr class="${close ? 'close' : ''}"><td>${label}</td><td class="num">${fmt(get(features, col), kind)}</td>` +
+            (withQuery ? `<td class="num">${fmt(f ? f.query : null, kind)}</td>` : '') + '</tr>';
+  }
+  return html + '</table>' + (withQuery ? '<div class="legend"><span>highlighted</span> = within 0.25 standard deviations of the query tile</div>' : '');
+}
+
+function card({ cls, img, title, sim, lines, features, withQuery, onGo }) {
+  const div = document.createElement('div'); div.className = 'card ' + cls;
+  div.innerHTML = `<div class="head"><img class="thumb" src="${img}" loading="lazy" alt="">
+      <div style="flex:1;min-width:0"><div class="title">${title}${sim != null ? `<span class="sim">${sim.toFixed(3)}</span>` : ''}</div>
+      <div class="kv">${lines}</div></div></div>
+    <button class="more">Show all statistics ▾</button><div class="details">${detailsTable(features, withQuery)}</div>`;
+  const thumb = div.querySelector('.thumb');
+  thumb.onclick = e => { e.stopPropagation(); thumb.classList.toggle('big'); div.classList.toggle('expanded'); };
+  div.querySelector('.head').onclick = onGo;
+  const more = div.querySelector('.more');
+  more.onclick = () => { div.classList.toggle('open'); more.textContent = div.classList.contains('open') ? 'Hide statistics ▴' : 'Show all statistics ▾'; };
+  return div;
+}
+
+function summary(f) {
+  const g = c => get(f, c);
+  return `buildings <b>${fmt(g('n_buildings'))}</b> · intersections <b>${fmt(g('n_intersections'))}</b> · streets <b>${fmt(g('road_km'), 'km')}</b><br>` +
+         `pop/km² <b>${fmt(g('pop_per_km2'))}</b> · income <b>${fmt(g('median_hh_income'), 'usd')}</b> · transit <b>${fmt(g('pct_commute_transit'), 'pct')}</b>`;
+}
 
 async function search() {
   const c = map.getCenter();
   const btn = $('search'); btn.disabled = true;
-  $('status').textContent = 'Fetching OSM data, rasterising and embedding the tile…';
+  $('status').textContent = 'Reading OSM features, rasterising and embedding the tile…';
   try {
     const r = await fetch('/api/search', { method: 'POST', headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ lon: c.lng, lat: c.lat, kind: $('kind').value, k: +$('k').value }) });
     const data = await r.json();
     if (!r.ok) throw new Error(data.error || r.statusText);
-    showQuery(data); showResults(data);
+    render(data);
     $('status').textContent = `${data.results.length} results in ${data.seconds}s · ` +
-      (data.query.n_osm_features == null ? data.query.source : `${data.query.n_osm_features} OSM features in the tile`);
+      (data.query.n_osm_features == null ? data.query.source : `${data.query.n_osm_features.toLocaleString()} OSM features in the tile`);
   } catch (e) {
     $('status').textContent = 'Error: ' + e.message;
   } finally { btn.disabled = false; }
 }
 
-function showQuery(data) {
-  const q = data.query, s = q.stats, d = q.demo;
-  $('qimg').src = 'data:image/png;base64,' + q.png;
-  $('qinfo').innerHTML =
-    `<b>Query tile</b> (${q.lat.toFixed(4)}, ${q.lon.toFixed(4)})<br>` +
-    `buildings <b>${fmt(s.n_buildings)}</b> · intersections <b>${fmt(s.n_intersections)}</b> · streets <b>${fmt(s.road_km, 1)} km</b><br>` +
-    `POIs <b>${fmt(s.n_pois)}</b> · parks <b>${pct(s.park_coverage)}</b> of tile<br>` +
-    `pop/km² <b>${fmt(d.pop_per_km2)}</b> · income <b>$${fmt(d.median_hh_income)}</b> · transit <b>${pct(d.pct_commute_transit)}</b>` +
-    (q.demo_meta.n_tracts ? '' : '<br><span style="color:#b00">no census tract here: demographics imputed</span>');
-  $('query').style.display = 'flex';
-  if (queryLayer) map.removeLayer(queryLayer);
-  queryLayer = L.polygon(q.polygon, { color: '#d00', weight: 2, fill: false }).addTo(map);
-}
-
-function showResults(data) {
-  const el = $('results'); el.innerHTML = '';
-  if (resultLayer) map.removeLayer(resultLayer);
-  resultLayer = L.layerGroup().addTo(map);
-  if (!data.results.length) { el.innerHTML = '<div class="empty">No neighbours found.</div>'; return; }
+function render(data) {
+  const q = data.query, el = $('results'); el.innerHTML = '';
+  const ring = q.polygon.slice(); ring.push(ring[0]);
+  map.getSource('query').setData({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] } });
+  map.getSource('result').setData(EMPTY);
+  const warn = q.demo_meta.n_tracts ? '' : '<br><span style="color:#b00">no census tract here: demographics imputed</span>';
+  el.appendChild(card({ cls: 'query', img: 'data:image/png;base64,' + q.png, title: 'Query · ' + q.place, sim: null,
+    lines: `${q.lat.toFixed(4)}, ${q.lon.toFixed(4)}<br>` + summary(q.features) + warn, features: q.features, withQuery: false,
+    onGo: () => map.flyTo({ center: [q.lon, q.lat], zoom: 14 }) }));
+  if (!data.results.length) { el.insertAdjacentHTML('beforeend', '<div class="empty">No neighbours found.</div>'); return; }
   for (const r of data.results) {
-    const div = document.createElement('div'); div.className = 'result';
-    div.innerHTML = `<img src="/api/tile/${r.tile_id}.png" loading="lazy" alt="">
-      <div style="flex:1"><div class="t">#${r.rank} ${r.state}<span class="sim">${r.similarity.toFixed(3)}</span></div>
-      <div class="kv">${r.lat.toFixed(4)}, ${r.lon.toFixed(4)} · ${fmt(r.distance_km)} km away<br>
-      buildings <b>${fmt(r.n_buildings)}</b> · intersections/km² <b>${fmt(r.intersections_per_km2)}</b><br>
-      pop/km² <b>${fmt(r.pop_per_km2)}</b> · income <b>$${fmt(r.median_hh_income)}</b></div></div>`;
-    div.onclick = () => {
-      map.setView([r.lat, r.lon], 14);
-      resultLayer.clearLayers();
-      L.geoJSON(r.geometry, { style: { color: '#1f6feb', weight: 2, fill: false } }).addTo(resultLayer);
-    };
-    el.appendChild(div);
+    el.appendChild(card({ cls: 'result', img: `/api/tile/${r.tile_id}.png`, title: `#${r.rank} ${r.place}`, sim: r.similarity,
+      lines: `${r.lat.toFixed(4)}, ${r.lon.toFixed(4)} · ${r.distance_km.toLocaleString()} km away<br>` + summary(r.features),
+      features: r.features, withQuery: true,
+      onGo: () => { map.flyTo({ center: [r.lon, r.lat], zoom: 14 }); map.getSource('result').setData({ type: 'Feature', geometry: r.geometry }); } }));
   }
 }
 $('search').onclick = search;
@@ -577,7 +943,15 @@ $('search').onclick = search;
 
 
 def make_handler(svc: Service):
-    page = PAGE.replace("__EXCLUDE__", str(int(EXCLUDE_KM))).replace("__TILE_M__", str(TILE_M)).encode()
+    import warnings
+    with warnings.catch_warnings():         # pyproj warns about lossy PROJ strings; these Albers/LCC ones round-trip exactly
+        warnings.simplefilter("ignore")
+        proj = {code: CRS(code).to_proj4().replace(" +type=crs", "") for code in ALL_CRS}
+    page = (PAGE.replace("__EXCLUDE__", str(int(EXCLUDE_KM))).replace("__TILE_M__", str(TILE_M))
+            .replace("__PROJ__", json.dumps(proj)).replace("__FEATURES__", json.dumps(FEATURE_LABELS))
+            .replace("__CRS_AK__", build_db.REGION_CRS["alaska"]).replace("__CRS_HI__", build_db.REGION_CRS["hawaii"])
+            .replace("__CRS_PR__", build_db.REGION_CRS["puerto-rico"]).replace("__CRS_DEFAULT__", build_db.DEFAULT_CRS)
+            ).encode()
 
     class Handler(BaseHTTPRequestHandler):
         def _send(self, code: int, body: bytes, ctype: str = "application/json"):
@@ -600,7 +974,7 @@ def make_handler(svc: Service):
                 return self._send(200, png, "image/png") if png else self._json(404, {"error": "no such tile"})
             if path == "/api/info":
                 return self._json(200, {"tiles": svc.n_tiles, "dim": svc.dim, "kinds": EMBEDDING_KINDS,
-                                        "exclude_km": EXCLUDE_KM, "min_spacing_km": MIN_SPACING_KM})
+                                        "exclude_km": EXCLUDE_KM, "min_spacing_km": MIN_SPACING_KM, "source": svc.source})
             self._json(404, {"error": "not found"})
 
         def do_POST(self):
@@ -613,12 +987,11 @@ def make_handler(svc: Service):
                 k = max(1, min(50, int(body.get("k", 10))))
                 t0 = time.time()
                 q = svc.embed_location(lon, lat)
-                results = svc.knn(q["embeddings"][kind], kind, lon, lat, k)
+                results = svc.knn(q, kind, lon, lat, k)
                 self._json(200, {
-                    "query": {"lon": lon, "lat": lat, "crs": q["crs"], "polygon": q["polygon"],
-                              "png": base64.b64encode(preview_rgb(q["png"])).decode(), "stats": q["stats"],
-                              "demo": q["demo"], "demo_meta": q["demo_meta"], "n_osm_features": q["n_osm_features"],
-                              "source": q["source"]},
+                    "query": {"lon": lon, "lat": lat, "crs": q["crs"], "polygon": q["polygon"], "place": q["place"],
+                              "png": base64.b64encode(preview_rgb(q["png"])).decode(), "features": q["features"],
+                              "demo_meta": q["demo_meta"], "n_osm_features": q["n_osm_features"], "source": q["source"]},
                     "kind": kind, "results": results, "seconds": round(time.time() - t0, 1),
                 })
             except Exception as e:                                   # surfaced in the panel's status line
@@ -638,10 +1011,23 @@ def main():
     ap.add_argument("--model", type=Path, default=MODEL_PATH)
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
+    ap.add_argument("--source", choices=["pbf", "overpass"], default="pbf",
+                    help="pbf = local Geofabrik extracts in data/osm (default); overpass = live Overpass API")
+    ap.add_argument("--build-features", default=None, metavar="STATES",
+                    help="pre-build the per-state feature caches ('all' or comma-separated slugs) and exit")
+    ap.add_argument("--build-places", action="store_true", help="(re)build the OSM place-name index and exit")
     args = ap.parse_args()
+    if args.build_features:
+        slugs = list(build_db.STATES) if args.build_features == "all" else args.build_features.split(",")
+        for slug in slugs:
+            ensure_features(slug.strip())
+        return
+    if args.build_places:
+        ensure_places(force=True)
+        return
     print("loading model and database ...", flush=True)
-    svc = Service(args.db, args.model)
-    print(f"{svc.n_tiles:,} tiles, {svc.dim}-d embeddings, device {svc.device}", flush=True)
+    svc = Service(args.db, args.model, args.source)
+    print(f"{svc.n_tiles:,} tiles, {svc.dim}-d embeddings, device {svc.device}, OSM source: {svc.source}", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(svc))
     print(f"SimilarityBlock demo at http://{args.host}:{args.port}  (Ctrl+C to stop)", flush=True)
     try:
