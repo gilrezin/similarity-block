@@ -7,8 +7,6 @@
 # This script builds the DuckDB spatial database used to then train the tiles for embedding neural networks across a latent space.
 #
 # ---------------------------------------------------------------------------------------------------
-# REVIEW NOTES on the original comment skeleton (kept inline below, marked "ORIGINAL:"), and the
-# additional steps that the proposal implies but the skeleton did not spell out (marked "ADDED:").
 #
 #   1. Projection. A "2x2 km cell with 1 km stride" only means something in a projected, equal-area
 #      CRS. Everything OSM gives us is WGS84 lat/lon, so each state is re-projected to an Albers
@@ -86,12 +84,12 @@ WORK_DIR = DATA / "work"
 PREVIEW_DIR = DATA / "previews"
 DB_PATH = DATA / "similarity-block.duckdb"
 
-# ADDED: per-state extracts instead of the single 12.3 GB national file (see review note 2).
+# per-state extracts instead of the single 12.3 GB national file (see review note 2).
 # The national file is still here if you really want one download:
 OSM_DOWNLOAD_URL = "https://download.geofabrik.de/north-america/us-latest.osm.pbf"
 GEOFABRIK_STATE_URL = "https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf"
 
-# ADDED: Geofabrik slug -> (state FIPS, USPS). The FIPS code keys the ACS API and tract GEOIDs.
+# Geofabrik slug -> (state FIPS, USPS). The FIPS code keys the ACS API and tract GEOIDs.
 STATES = {
     "alabama": ("01", "AL"), "alaska": ("02", "AK"), "arizona": ("04", "AZ"), "arkansas": ("05", "AR"),
     "california": ("06", "CA"), "colorado": ("08", "CO"), "connecticut": ("09", "CT"), "delaware": ("10", "DE"),
@@ -108,7 +106,7 @@ STATES = {
     "west-virginia": ("54", "WV"), "wisconsin": ("55", "WI"), "wyoming": ("56", "WY"), "puerto-rico": ("72", "PR"),
 }
 
-# ADDED: equal-area CRS per region (review note 1). Tiles are square in these units (metres).
+# equal-area CRS per region (review note 1). Tiles are square in these units (metres).
 DEFAULT_CRS = "EPSG:5070"  # NAD83 / Conus Albers
 REGION_CRS = {"alaska": "EPSG:3338", "hawaii": "ESRI:102007", "puerto-rico": "EPSG:32161"}
 
@@ -118,7 +116,7 @@ K = TILE_M // STRIDE_M
 assert TILE_M % STRIDE_M == 0 and K >= 1
 RASTER_PX = 256        # 2000 m / 256 px = 7.8 m per pixel
 
-# ADDED: the "rural" cut. A tile (4 km^2) is kept when it has at least MIN_BUILDINGS footprints, OR a
+# the "rural" cut. A tile (4 km^2) is kept when it has at least MIN_BUILDINGS footprints, OR a
 # street network of at least MIN_INTERSECTIONS intersections and MIN_ROAD_KM of streets (OSM building
 # coverage is patchy in some regions, so the road rule is a fallback). Tune and re-run with --force.
 MIN_BUILDINGS = 250
@@ -130,7 +128,6 @@ ACS_API = f"https://api.census.gov/data/{ACS_YEAR}/acs/acs5"
 ACS_CONCURRENCY = 5     # states fetched from the API at the same time
 TRACT_CB_URL = f"https://www2.census.gov/geo/tiger/GENZ{ACS_YEAR}/shp/cb_{ACS_YEAR}_us_tract_500k.zip"
 
-# ORIGINAL list, corrected (review note 3). Denominator rows are marked (denom).
 ACS_VARIABLES = {
     "B01003_001E": "total population",                                        # was B01001_001E (same value)
     "B19013_001E": "median household income (median)",                        # income
@@ -196,7 +193,7 @@ def log(msg: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ADDED: .env loader (CENSUS_API_KEY). No python-dotenv dependency; existing env vars win.
+#  .env loader (CENSUS_API_KEY). No python-dotenv dependency; existing env vars win.
 # ---------------------------------------------------------------------------------------------------
 def load_dotenv(path: Path = Path(".env")) -> None:
     if not path.is_file():
@@ -211,9 +208,9 @@ def load_dotenv(path: Path = Path(".env")) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: if our osm.pbf file does not exist in the data folder, download it there
-# ORIGINAL:   3. Stream the download and write in chunks
-# ADDED: resumable (HTTP Range) download into a .part file, md5 check against Geofabrik's .md5 file.
+#  if our osm.pbf file does not exist in the data folder, download it there
+#    3. Stream the download and write in chunks
+#  resumable (HTTP Range) download into a .part file, md5 check against Geofabrik's .md5 file.
 # ---------------------------------------------------------------------------------------------------
 def download(url: str, dest: Path, expected_md5: str | None = None) -> None:
     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -278,8 +275,8 @@ def download_tracts() -> Path:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: grab the ACS tabular data for those census tracts as specified in ACS_VARIABLES
-# ADDED: fetched one state at a time (API requirement), lazily for the processed state plus any
+#  grab the ACS tabular data for those census tracts as specified in ACS_VARIABLES
+#  fetched one state at a time (API requirement), lazily for the processed state plus any
 # neighbouring state whose tracts touch its tiles. Sentinel values (-666666666 etc.) become NULL.
 # Cached as JSON under data/acs/.
 # ---------------------------------------------------------------------------------------------------
@@ -316,7 +313,7 @@ def fetch_acs_state(fips: str, key: str) -> dict[str, dict[str, float | None]]:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: if the DuckDB Spatial database does not exist, create an empty one
+#  if the DuckDB Spatial database does not exist, create an empty one
 # ---------------------------------------------------------------------------------------------------
 def open_db(path: Path, threads: int | None, memory: str | None) -> duckdb.DuckDBPyConnection:
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -386,7 +383,7 @@ def load_tracts(con: duckdb.DuckDBPyConnection) -> None:
         return
     shp = download_tracts()
     log("Loading census tract boundaries ...")
-    # ADDED: the cartographic boundary file is NAD83 (EPSG:4269); kept as-is here and re-projected
+    #  the cartographic boundary file is NAD83 (EPSG:4269); kept as-is here and re-projected
     # per state. 500k generalisation is far below the 2 km tile scale.
     con.execute(f"""
         INSERT INTO tracts
@@ -422,9 +419,9 @@ def load_acs(con: duckdb.DuckDBPyConnection, key: str, fips_needed: set[str]) ->
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: NEXT STEP: split the downloaded osm.pbf file into 2kmx2km chunks with 1km stride
-# ORIGINAL: using DuckDB Spatial, load the OSM PBF file
-# ADDED: one state at a time into a scratch DB attached as schema "w". ST_ReadOSM yields raw nodes
+#  split the downloaded osm.pbf file into 2kmx2km chunks with 1km stride
+#  using DuckDB Spatial, load the OSM PBF file
+#  one state at a time into a scratch DB attached as schema "w". ST_ReadOSM yields raw nodes
 # and ways; way geometries are rebuilt by joining node refs to node coordinates. Multipolygon
 # relations (a minority of large buildings) are not assembled.
 # ---------------------------------------------------------------------------------------------------
@@ -505,7 +502,7 @@ def extract_osm_features(con: duckdb.DuckDBPyConnection, pbf: Path, crs: str) ->
     """)
     con.execute("DELETE FROM w.feats WHERE geom IS NULL OR ST_IsEmpty(geom)")
 
-    # ADDED: street intersections = nodes where >= 3 street segments meet (endpoint counts 1,
+    #  street intersections = nodes where >= 3 street segments meet (endpoint counts 1,
     # pass-through counts 2), computed from way node lists so split ways are not miscounted.
     con.execute(f"""
         CREATE TABLE w.intersections AS
@@ -523,10 +520,10 @@ def extract_osm_features(con: duckdb.DuckDBPyConnection, pbf: Path, crs: str) ->
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: for each 2x2 km cell (1km stride)
-# ORIGINAL:     query all nodes inside the 2x2 km bounding box
-# ORIGINAL:     if the returned response is below a given length, it is likely rural land -- DISCARD.
-# ADDED: done in bulk, not per tile: stats per 1 km base cell, tile = sum of K x K cells, then the
+#  for each 2x2 km cell (1km stride)
+#      query all nodes inside the 2x2 km bounding box
+#      if the returned response is below a given length, it is likely rural land -- DISCARD.
+#  done in bulk, not per tile: stats per 1 km base cell, tile = sum of K x K cells, then the
 # rural threshold. Road length is clipped to each cell it crosses; buildings/POIs/intersections are
 # assigned by centroid. Also produces the precomputed "urban stats" the proposal feeds to the MLP.
 # ---------------------------------------------------------------------------------------------------
@@ -603,12 +600,12 @@ def build_tiles(con: duckdb.DuckDBPyConnection, slug: str, crs: str) -> int:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: grab all census tracts within this bbox
-# ORIGINAL: census tracts that intersect with the bbox should be included,
-# ORIGINAL: but use their population data as a percentage of the census tract that is within the boundary
-# ORIGINAL: (assumes even distribution of population across the census tract)
-# ORIGINAL: combine housing type variables; those living in units more than 5 units get placed into one variable
-# ADDED: counts are split by area share; medians are area-weighted means; shares are derived here.
+#  grab all census tracts within this bbox
+#  census tracts that intersect with the bbox should be included,
+#  but use their population data as a percentage of the census tract that is within the boundary
+#  (assumes even distribution of population across the census tract)
+#  combine housing type variables; those living in units more than 5 units get placed into one variable
+#  counts are split by area share; medians are area-weighted means; shares are derived here.
 # ---------------------------------------------------------------------------------------------------
 def build_tile_acs(con: duckdb.DuckDBPyConnection, crs: str, key: str) -> None:
     con.execute(f"""
@@ -682,8 +679,8 @@ def build_tile_acs(con: duckdb.DuckDBPyConnection, crs: str, key: str) -> None:
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: rasterize this data - include road data; color all amenity nodes separately
-# ADDED: 4-channel PNG (RGBA) per tile: R = building footprints, G = roads (brighter/wider for
+# rasterize this data - include road data; color all amenity nodes separately
+# 4-channel PNG (RGBA) per tile: R = building footprints, G = roads (brighter/wider for
 # higher class), B = POIs (3 px dots), A = parks (leisure=park polygons). North up, tile bounds =
 # image bounds. Load with Image.open(...).convert("RGBA"); a ResNet needs its first conv layer
 # changed to 4 input channels (torchvision: resnet.conv1 = nn.Conv2d(4, 64, 7, 2, 3, bias=False)).
@@ -767,8 +764,8 @@ def build_rasters(con: duckdb.DuckDBPyConnection, max_tiles: int | None, workers
 
 
 # ---------------------------------------------------------------------------------------------------
-# ORIGINAL: add a row to the output DB containing both the rasterized data and the tabular data
-# ADDED: border tiles seen from two states: keep the copy with more buildings.
+#  add a row to the output DB containing both the rasterized data and the tabular data
+#  border tiles seen from two states: keep the copy with more buildings.
 # ---------------------------------------------------------------------------------------------------
 def commit_state(con: duckdb.DuckDBPyConnection, slug: str, pbf: Path, md5: str, with_raster: bool,
                  force: bool) -> int:

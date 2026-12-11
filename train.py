@@ -9,7 +9,7 @@
 # Built environment, demographics, and CLIP joint embedding.
 #
 # ---------------------------------------------------------------------------------------------------
-# DESIGN (what is trained, and why each choice is made)
+# DESIGN:
 #
 #   Three encoders, one shared 128-d latent space (cosine geometry, every embedding L2-normalised):
 #     raster encoder  ResNet-18, ImageNet-pretrained, first conv widened to the 4 raster channels
