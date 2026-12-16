@@ -19,8 +19,12 @@
 #      state runs build-db's extract_osm_features() over that state once and keeps only the
 #      resulting roads / buildings / parks / POIs / intersections, R-tree indexed, in
 #      data/osm-features/<state>.duckdb (seconds for small states, a few minutes for CA or TX;
-#      `python query.py --build-features all` does them all up front). --source overpass instead
-#      fetches live data from the Overpass API with the same tag filters.
+#      `python query.py --build-features all` does them all up front). Once the state caches exist,
+#      `python query.py --merge-features` copies them into one nationwide file,
+#      data/osm-features/us.duckdb (same tables plus state + crs columns, fresh R-tree indexes).
+#      A query looks there first, falls back to the per-state caches (building one if needed),
+#      and only then to the live Overpass API with the same tag filters; --source overpass skips
+#      the local caches altogether.
 #   3. The tile is rasterised with build-db's own rasterize_tile() (same 4 channels, same styling),
 #      the urban stats are computed with the same definitions (centroid-in-tile buildings, degree>=3
 #      street intersections, clipped street length, clipped park area), and demographics are
@@ -74,6 +78,7 @@ DB_PATH = HERE / "data" / "similarity-block.duckdb"
 MODEL_PATH = HERE / "models" / "similarity-block.pt"
 PBF_DIR = HERE / build_db.OSM_DIR                    # data/osm/<state>-latest.osm.pbf (from build-db.py)
 FEATURES_DIR = HERE / "data" / "osm-features"        # per-state feature cache built from those PBFs
+NATIONAL_DB = FEATURES_DIR / "us.duckdb"             # all state caches merged (python query.py --merge-features)
 PLACES_DB = HERE / "data" / "osm-places.duckdb"      # nationwide admin boundaries + place nodes
 OVERPASS_URLS = (                       # tried in order; the public instances are often at capacity
     "https://overpass-api.de/api/interpreter",
@@ -364,6 +369,87 @@ def local_features(slugs: list[str], bounds) -> tuple[list, list]:
 
 
 # ---------------------------------------------------------------------------------------------------
+# Step 2 (preferred): the state caches merged into one nationwide file
+# ---------------------------------------------------------------------------------------------------
+def merge_features(slugs: list[str] | None = None) -> Path:
+    """Copy every per-state cache into data/osm-features/us.duckdb: the same feats / intersections
+    tables with `state` and `crs` columns, fresh R-tree indexes (indexes cannot be copied between
+    files), and a `built` table recording which state file went in. The per-state files are left
+    in place. Every lookup in the merged file must filter on crs as well as the envelope: Alaska,
+    Hawaii and Puerto Rico are projected separately and their coordinates overlap CONUS numbers.
+    A state whose cache is missing is built first; a state with no PBF either is skipped."""
+    slugs = slugs or list(build_db.STATES)
+    have = [s for s in slugs if (FEATURES_DIR / f"{s}.duckdb").is_file() or (PBF_DIR / f"{s}-latest.osm.pbf").is_file()]
+    skipped = [s for s in slugs if s not in have]
+    if skipped:
+        print(f"skipping {len(skipped)} state(s) with neither a feature cache nor a PBF: {', '.join(skipped)}", flush=True)
+    if not have:
+        raise RuntimeError(f"nothing to merge: no feature caches in {FEATURES_DIR} and no PBFs in {PBF_DIR}")
+    for slug in have:
+        ensure_features(slug)
+    tmp = FEATURES_DIR / "us.partial.duckdb"
+    for p in (tmp, tmp.with_name(tmp.name + ".wal")):
+        if p.exists():
+            p.unlink()
+    print(f"merging {len(have)} state feature caches into {NATIONAL_DB.name} ...", flush=True)
+    t0 = time.time()
+    con = duckdb.connect()
+    try:
+        con.execute("LOAD spatial")
+        con.execute(f"SET temp_directory = '{(FEATURES_DIR / 'tmp').as_posix()}'")
+        con.execute("SET preserve_insertion_order = false; SET enable_progress_bar = false")
+        con.execute(f"ATTACH '{tmp.as_posix()}' AS n")
+        con.execute("CREATE TABLE n.feats (state VARCHAR, crs VARCHAR, kind VARCHAR, cls VARCHAR, geom GEOMETRY)")
+        con.execute("CREATE TABLE n.intersections (state VARCHAR, crs VARCHAR, geom GEOMETRY)")
+        con.execute("""CREATE TABLE n.built (state VARCHAR PRIMARY KEY, crs VARCHAR, source VARCHAR, source_bytes BIGINT,
+                       source_mtime TIMESTAMP, n_feats BIGINT, n_intersections BIGINT, merged_at TIMESTAMP)""")
+        for slug in have:
+            t1 = time.time()
+            path = FEATURES_DIR / f"{slug}.duckdb"
+            crs = build_db.REGION_CRS.get(slug, build_db.DEFAULT_CRS)
+            con.execute(f"ATTACH '{path.as_posix()}' AS s (READ_ONLY)")
+            try:
+                con.execute("INSERT INTO n.feats SELECT ?, ?, kind, cls, geom FROM s.feats", [slug, crs])
+                con.execute("INSERT INTO n.intersections SELECT ?, ?, geom FROM s.intersections", [slug, crs])
+                n_f = con.execute("SELECT count(*) FROM s.feats").fetchone()[0]
+                n_i = con.execute("SELECT count(*) FROM s.intersections").fetchone()[0]
+            finally:
+                con.execute("DETACH s")
+            st = path.stat()
+            con.execute("INSERT INTO n.built VALUES (?, ?, ?, ?, to_timestamp(?), ?, ?, now()::TIMESTAMP)",
+                        [slug, crs, path.name, st.st_size, st.st_mtime, n_f, n_i])
+            print(f"  {slug}: {n_f:,} features, {n_i:,} intersections ({time.time() - t1:.0f} s)", flush=True)
+        print("  building R-tree indexes ...", flush=True)
+        con.execute("CREATE INDEX feats_rtree ON n.feats USING RTREE (geom)")
+        con.execute("CREATE INDEX int_rtree ON n.intersections USING RTREE (geom)")
+        con.execute("DETACH n")
+    finally:
+        con.close()
+    if NATIONAL_DB.exists():
+        NATIONAL_DB.unlink()
+    tmp.replace(NATIONAL_DB)
+    print(f"  {NATIONAL_DB.name} ready in {(time.time() - t0) / 60:.1f} min ({NATIONAL_DB.stat().st_size / 1e6:,.0f} MB)", flush=True)
+    return NATIONAL_DB
+
+
+def national_features(ncon, crs: str, bounds) -> tuple[list, list]:
+    """feats + intersection points intersecting the tile, from the merged nationwide cache. The crs
+    filter keeps the three non-CONUS projections apart; the R-tree index is still used (verified
+    with EXPLAIN). Ways crossing a state line are present once per state, hence the de-duplication."""
+    xmin, ymin, xmax, ymax = bounds
+    env = f"ST_MakeEnvelope({xmin}, {ymin}, {xmax}, {ymax})"
+    feats, seen = [], set()
+    for kind, cls, wkb in ncon.execute(
+            f"SELECT kind, cls, ST_AsWKB(geom) FROM feats WHERE crs = ? AND ST_Intersects(geom, {env})", [crs]).fetchall():
+        key = (kind, cls, bytes(wkb))
+        if key not in seen:
+            seen.add(key); feats.append(key)
+    pts = set(ncon.execute(
+        f"SELECT ST_X(geom), ST_Y(geom) FROM intersections WHERE crs = ? AND ST_Intersects(geom, {env})", [crs]).fetchall())
+    return feats, sorted(pts)
+
+
+# ---------------------------------------------------------------------------------------------------
 # Step 5: place names from OSM (admin boundary relations + place nodes), nationwide, built once
 # ---------------------------------------------------------------------------------------------------
 def _state_places(con, pbf: Path, slug: str) -> tuple[int, int]:
@@ -562,11 +648,32 @@ class Service:
         self.n_tiles = self.con.execute("SELECT count(*) FROM tile_embeddings").fetchone()[0]
         self.places = duckdb.connect(str(ensure_places()), read_only=True)
         self.places.execute("LOAD spatial")
+        # the merged nationwide feature cache, if --merge-features has been run; a state that was not
+        # in the merge (no PBF at the time) still goes through its per-state cache
+        self.national, self.merged_states = None, set()
+        if source != "overpass" and NATIONAL_DB.is_file():
+            self.national = duckdb.connect(str(NATIONAL_DB), read_only=True)
+            self.national.execute("LOAD spatial")
+            self.merged_states = {r[0] for r in self.national.execute("SELECT state FROM built").fetchall()}
         self.model, self.stats_sc, self.demo_sc, self.device = train.load_model(model_path)
         self.lock = threading.Lock()
 
     def cursor(self):
         return self.con.cursor()          # per-request connection: DuckDB connections are not thread-safe
+
+    # -- OSM features for one tile: nationwide cache -> per-state caches -> (caller) Overpass --------
+    def cached_features(self, slugs: list[str], crs: str, bounds) -> tuple[list, list, str]:
+        """Raises RuntimeError when no local cache can cover the tile."""
+        merged_crs = {build_db.REGION_CRS.get(s, build_db.DEFAULT_CRS) for s in self.merged_states}
+        # the merged file covers the tile when every state it touches went into the merge; a tile
+        # outside every tract (coast, large water) can only be served from the merged file
+        if self.national is not None and crs in merged_crs and set(slugs) <= self.merged_states:
+            feats, pts = national_features(self.national.cursor(), crs, bounds)
+            return feats, pts, f"local OSM extract ({NATIONAL_DB.name}), embedded now"
+        if not slugs:
+            raise RuntimeError("the crosshair is outside every census tract and the merged cache does not cover it")
+        feats, pts = local_features(slugs, bounds)
+        return feats, pts, f"local OSM extract ({', '.join(slugs)}), embedded now"
 
     # -- feature comparison -----------------------------------------------------------------------
     def standardized(self, feats: dict) -> np.ndarray:
@@ -602,12 +709,13 @@ class Service:
         con = self.cursor()
         try:
             slugs = states_for_tile(con, wkt)
-            if self.source == "pbf":
-                if not slugs:
-                    raise RuntimeError("the crosshair is outside every census tract (outside the US?)")
-                feats, intersections = local_features(slugs, bounds)
-                source = f"local OSM extract ({', '.join(slugs)}), embedded now"
-            else:
+            feats = None
+            if self.source != "overpass":       # merged nationwide cache, then the per-state caches
+                try:
+                    feats, intersections, source = self.cached_features(slugs, crs, bounds)
+                except RuntimeError as e:
+                    print(f"local OSM caches cannot serve this tile ({e}); trying Overpass", flush=True)
+            if feats is None:                   # last resort: live Overpass, then the nearest stored tile
                 try:
                     elements = fetch_osm(min(lats), min(lons), max(lats), max(lons))
                 except RuntimeError as e:
@@ -1012,22 +1120,32 @@ def main():
     ap.add_argument("--host", default="127.0.0.1")
     ap.add_argument("--port", type=int, default=8000)
     ap.add_argument("--source", choices=["pbf", "overpass"], default="pbf",
-                    help="pbf = local Geofabrik extracts in data/osm (default); overpass = live Overpass API")
+                    help="pbf = local caches built from the Geofabrik extracts in data/osm, merged file first, "
+                         "per-state files second, Overpass last (default); overpass = live Overpass API only")
     ap.add_argument("--build-features", default=None, metavar="STATES",
                     help="pre-build the per-state feature caches ('all' or comma-separated slugs) and exit")
+    ap.add_argument("--merge-features", action="store_true",
+                    help="combine the per-state feature caches into data/osm-features/us.duckdb (building any "
+                         "that are missing) and exit; combine with --build-features to limit the states")
     ap.add_argument("--build-places", action="store_true", help="(re)build the OSM place-name index and exit")
     args = ap.parse_args()
-    if args.build_features:
-        slugs = list(build_db.STATES) if args.build_features == "all" else args.build_features.split(",")
-        for slug in slugs:
-            ensure_features(slug.strip())
+    if args.build_features or args.merge_features:
+        slugs = None
+        if args.build_features:
+            slugs = list(build_db.STATES) if args.build_features == "all" else [s.strip() for s in args.build_features.split(",")]
+            for slug in slugs:
+                ensure_features(slug)
+        if args.merge_features:
+            merge_features(slugs)
         return
     if args.build_places:
         ensure_places(force=True)
         return
     print("loading model and database ...", flush=True)
     svc = Service(args.db, args.model, args.source)
-    print(f"{svc.n_tiles:,} tiles, {svc.dim}-d embeddings, device {svc.device}, OSM source: {svc.source}", flush=True)
+    cache = (f"{NATIONAL_DB.name} ({len(svc.merged_states)} states merged) + per-state caches" if svc.national is not None
+             else "per-state caches only (run --merge-features for a nationwide file)") if svc.source != "overpass" else "Overpass only"
+    print(f"{svc.n_tiles:,} tiles, {svc.dim}-d embeddings, device {svc.device}, OSM source: {cache}", flush=True)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(svc))
     print(f"SimilarityBlock demo at http://{args.host}:{args.port}  (Ctrl+C to stop)", flush=True)
     try:

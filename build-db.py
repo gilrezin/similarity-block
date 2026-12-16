@@ -84,9 +84,7 @@ WORK_DIR = DATA / "work"
 PREVIEW_DIR = DATA / "previews"
 DB_PATH = DATA / "similarity-block.duckdb"
 
-# per-state extracts instead of the single 12.3 GB national file (see review note 2).
-# The national file is still here if you really want one download:
-OSM_DOWNLOAD_URL = "https://download.geofabrik.de/north-america/us-latest.osm.pbf"
+# per-state extracts instead of the single 12.3 GB national file
 GEOFABRIK_STATE_URL = "https://download.geofabrik.de/north-america/us/{slug}-latest.osm.pbf"
 
 # Geofabrik slug -> (state FIPS, USPS). The FIPS code keys the ACS API and tract GEOIDs.
